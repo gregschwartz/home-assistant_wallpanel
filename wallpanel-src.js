@@ -3,7 +3,11 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.66.0-greg.1";
+const version = "4.66.3-greg.1";
+const mediaLoadRetryDelay = 1000;
+const mediaListRetryDelay = 3000;
+const mediaListRateLimitRetryDelay = 60000;
+const maxMediaListRateLimitRetryDelay = 3600000;
 const defaultConfig = {
 	enabled: false,
 	enabled_on_views: [],
@@ -69,7 +73,7 @@ const defaultConfig = {
 	media_vertical_align: "middle", // top / middle  / bottom
 	media_list_update_interval: 3600,
 	media_list_max_size: 500,
-	media_order: "random", // sorted / random / random_but_synced
+	media_order: "random", // sorted / random / random_but_synced / random_path
 	exclude_filenames: [], // Excluded filenames (regex)
 	exclude_media_types: [], // Exclude media types (image / video)
 	exclude_media_orientation: "", // Exclude media items with this orientation (landscape / portrait / auto)
@@ -258,10 +262,146 @@ function stringify(obj) {
 			}
 			processedObjects.push(value);
 		}
+		if (value instanceof Error || (typeof DOMException !== "undefined" && value instanceof DOMException)) {
+			const serializedError = {
+				name: value.name,
+				message: value.message,
+				stack: value.stack
+			};
+			if ("cause" in value) {
+				serializedError.cause = value.cause;
+			}
+			Object.keys(value).forEach((property) => {
+				serializedError[property] = value[property];
+			});
+			return serializedError;
+		}
 		return value;
 	});
 	return json;
 }
+
+function getRetryAfterDelay(response) {
+	const retryAfter = response.headers.get("Retry-After");
+	if (retryAfter) {
+		const seconds = Number(retryAfter);
+		if (Number.isFinite(seconds) && seconds >= 0) {
+			return Math.round(seconds * 1000);
+		}
+		const retryAt = Date.parse(retryAfter);
+		if (Number.isFinite(retryAt)) {
+			return Math.max(0, retryAt - Date.now());
+		}
+	}
+
+	// Unsplash exposes the rate-limit reset time as a Unix timestamp.
+	const rateLimitReset = Number(response.headers.get("X-Ratelimit-Reset"));
+	if (Number.isFinite(rateLimitReset) && rateLimitReset > 0) {
+		const retryAt = rateLimitReset > 1000000000000 ? rateLimitReset : rateLimitReset * 1000;
+		return Math.max(0, retryAt - Date.now());
+	}
+	return null;
+}
+
+// Messages shown before the wallpanel element exists (e.g. config errors during
+// setup) get their own container attached to the document. Blocking dialogs like
+// alert() must never be used: on an unattended wall panel nobody is there to
+// dismiss them and the page stops rendering until somebody does.
+const fallbackMessages = {
+	container: null,
+	queue: [],
+	colors: {
+		error: ["#f8d7da", "#721c24"],
+		warning: ["#fff3cd", "#856404"],
+		info: ["#d1ecf1", "#0c5460"],
+		success: ["#d4edda", "#155724"]
+	},
+	getContainer: function () {
+		if (fallbackMessages.container && fallbackMessages.container.isConnected) {
+			return fallbackMessages.container;
+		}
+		if (!document.body) {
+			return null;
+		}
+		const container = document.createElement("div");
+		container.id = "wallpanel-fallback-message-container";
+		Object.assign(container.style, {
+			position: "fixed",
+			top: "1rem",
+			right: "1rem",
+			bottom: "1rem",
+			display: "flex",
+			flexDirection: "column",
+			alignItems: "flex-end",
+			justifyContent: "flex-start",
+			gap: "0.5rem",
+			zIndex: "100000",
+			pointerEvents: "none"
+		});
+		document.body.appendChild(container);
+		fallbackMessages.container = container;
+		return container;
+	},
+	show: function (type, title, text, timeout = 10000) {
+		const container = fallbackMessages.getContainer();
+		if (!container) {
+			// Document not ready yet - show as soon as it is
+			if (!fallbackMessages.queue.length) {
+				document.addEventListener("DOMContentLoaded", fallbackMessages.flushQueue, { once: true });
+			}
+			fallbackMessages.queue.push([type, title, text, timeout]);
+			return;
+		}
+		const colors = fallbackMessages.colors[type] || fallbackMessages.colors.info;
+		const message = document.createElement("div");
+		Object.assign(message.style, {
+			width: "30em",
+			maxWidth: "100%",
+			boxSizing: "border-box",
+			padding: "1em",
+			borderRadius: "0.5rem",
+			border: `1px solid ${colors[1]}`,
+			boxShadow: "0 4px 12px rgba(0, 0, 0, 0.3)",
+			fontSize: "1.2em",
+			backgroundColor: colors[0],
+			color: colors[1],
+			cursor: "pointer",
+			pointerEvents: "auto",
+			opacity: "0",
+			transform: "translateX(100%)",
+			transition: "all 0.4s ease"
+		});
+
+		const titleDiv = document.createElement("div");
+		titleDiv.style.fontWeight = "bold";
+		titleDiv.style.marginBottom = "0.25rem";
+		titleDiv.textContent = title;
+		message.appendChild(titleDiv);
+
+		const textDiv = document.createElement("div");
+		textDiv.textContent = text;
+		message.appendChild(textDiv);
+
+		const remove = () => {
+			message.style.opacity = "0";
+			message.style.transform = "translateX(100%)";
+			setTimeout(() => message.remove(), 400);
+		};
+		message.addEventListener("click", remove);
+
+		container.appendChild(message);
+		requestAnimationFrame(() => {
+			message.style.opacity = "1";
+			message.style.transform = "translateX(0)";
+		});
+		setTimeout(remove, timeout);
+	},
+	flushQueue: function () {
+		const queued = fallbackMessages.queue;
+		fallbackMessages.queue = [];
+		queued.forEach((args) => fallbackMessages.show.apply(null, args));
+	}
+};
 
 const logger = {
 	messages: [],
@@ -374,10 +514,8 @@ const logger = {
 		logger.addMessage("error", arguments);
 		if (config.alert_errors) {
 			const msg = `Wallpanel error: ${stringify(arguments)}`;
-			if (wallpanel) {
-				wallpanel.showMessage("error", "Error", msg, 10000);
-			} else {
-				alert(msg);
+			if (!wallpanel || !wallpanel.showMessage("error", "Error", msg, 10000)) {
+				fallbackMessages.show("error", "Error", msg, 10000);
 			}
 		}
 	},
@@ -560,7 +698,9 @@ class CameraMotionDetection {
 		this.canvasElement.style.display = "none";
 		document.body.appendChild(this.canvasElement);
 
-		this.context = this.canvasElement.getContext("2d", { willReadFrequently: true });
+		this.context = this.canvasElement.getContext("2d", {
+			willReadFrequently: true
+		});
 		this._elementsAppended = true;
 	}
 
@@ -885,6 +1025,10 @@ function mergeConfig(target, ...sources) {
 					if (typeof val === "string" || val instanceof String) {
 						val = val.replace(/\$\{browser_id\}/g, browserId ? browserId : "browser-id-unset");
 						val = val.replace(/\$\{entity:\s*([^}]+\.[^}]+)\}/g, replacer);
+					} else if (Array.isArray(val)) {
+						val = val.map((item) => processValue(item));
+					} else if (isObject(val)) {
+						val = Object.fromEntries(Object.entries(val).map(([key, value]) => [key, processValue(value)]));
 					}
 					if (typeof target[key] === "boolean") {
 						if (val === null || val === undefined) {
@@ -895,11 +1039,7 @@ function mergeConfig(target, ...sources) {
 					}
 					return val;
 				}
-				if (Array.isArray(val)) {
-					val = val.map((v) => processValue(v));
-				} else {
-					val = processValue(val);
-				}
+				val = processValue(val);
 				if (Array.isArray(target[key]) && typeof val === "string") {
 					val = val.split(",").map((item) => item.trim());
 				}
@@ -1245,24 +1385,30 @@ function setToolbarVisibility(hideToolbar, hideActionItems) {
 			return;
 		}
 		huiRoot = huiRoot.shadowRoot;
-		const view = huiRoot.querySelector("#view");
 		let appToolbar = huiRoot.querySelector("app-toolbar");
 		if (!appToolbar) {
 			// Changed with 2023.04
 			appToolbar = huiRoot.querySelector("div.toolbar");
 		}
+		const toolbarStyleId = "wallpanel-toolbar-visibility";
+		let toolbarStyle = huiRoot.querySelector(`#${toolbarStyleId}`);
 		if (hideToolbar) {
-			appToolbar.style.setProperty("display", "none");
-			if (!config.keep_toolbar_space) {
-				view.style.minHeight = "100vh";
-				view.style.marginTop = "0";
-				view.style.paddingTop = "0";
+			if (!toolbarStyle) {
+				toolbarStyle = document.createElement("style");
+				toolbarStyle.id = toolbarStyleId;
+				huiRoot.appendChild(toolbarStyle);
 			}
+			// HA may recreate the header after WallPanel initializes. A stylesheet
+			// continues to apply to replacement elements, unlike inline styles.
+			toolbarStyle.textContent = `.header, app-toolbar, div.toolbar { display: none !important; }${
+				config.keep_toolbar_space
+					? ""
+					: "#view { min-height: 100vh !important; margin-top: 0 !important; padding-top: 0 !important; }"
+			}`;
 		} else {
-			appToolbar.style.removeProperty("display");
-			view.style.removeProperty("min-height");
-			view.style.removeProperty("margin-top");
-			view.style.removeProperty("padding-top");
+			if (toolbarStyle) {
+				toolbarStyle.remove();
+			}
 			const actionItems = appToolbar.querySelector("div.action-items");
 			if (hideActionItems) {
 				actionItems.style.setProperty("display", "none");
@@ -1360,9 +1506,15 @@ function initWallpanel() {
 			this.mediaList = [];
 			this.mediaIndex = -1;
 			this.mediaListDirection = "forwards"; // forwards, backwards
+			this.mediaPathLists = [];
+			this.mediaPathQueue = [];
+			this.currentMediaPath = null;
 			this.lastMediaListUpdate;
 			this.updatingMediaList = false;
+			this.mediaListRetryAt = 0;
+			this.mediaListRetryTimer = null;
 			this.updatingMedia = false;
+			this.mediaLoadRetryAt = 0;
 			this.lastMediaUpdate = 0;
 			this.isPaused = false;
 			this.displayTime = null;
@@ -1377,9 +1529,11 @@ function initWallpanel() {
 			this.lastMove = null;
 			this.lastCorner = 0; // 0 - top left, 1 - bottom left, 2 - bottom right, 3 - top right
 			this.translateTimeout = null;
+			this.afterFadeoutTimer = null;
 			this.lastClickTime = 0;
 			this.clickCount = 0;
 			this.touchStartX = -1;
+			this.touchStartY = -1;
 			this.currentWidth = 0;
 			this.currentHeight = 0;
 			this.energyCollectionUpdateEnabled = false;
@@ -2069,7 +2223,10 @@ function initWallpanel() {
 					}
 
 					const viewElement = document.createElement("hui-view");
-					viewElement.route = { prefix: "/" + activePanel, path: "/" + view.path };
+					viewElement.route = {
+						prefix: "/" + activePanel,
+						path: "/" + viewConfig.path
+					};
 					viewElement.lovelace = this.lovelace;
 					viewElement.panel = this.hass.panels[activePanel];
 					viewElement.hass = this.hass;
@@ -2155,13 +2312,8 @@ function initWallpanel() {
 			/* If config.video_play_to_end is true and the mediaElement is a video with a
 			 * duration longer or equal to the config.display_time, use the video duration
 			 * as WallpanelView.displayTime. Otherwise just use config.display_time.
-			 * During updateMedia the next media element is loaded in the background and if
-			 * an error occurs while loading the media element, the display time should be
-			 * set to 0 to move on to the next media element.
 			 **/
-			if (mediaElement.updateMediaError) {
-				this.displayTime = 0;
-			} else if (mediaElement.play_to_end && !mediaElement.loop) {
+			if (mediaElement.play_to_end && !mediaElement.loop) {
 				this.displayTime = mediaElement.duration;
 			} else {
 				this.displayTime = displayTime;
@@ -2236,6 +2388,65 @@ function initWallpanel() {
 			return this.getMediaElement(false, mediaElement);
 		}
 
+		releaseMediaElement(mediaElement) {
+			if (!mediaElement) {
+				return;
+			}
+
+			// Remove compositor references after a crossfade. In particular, keeping the
+			// old image URL on an invisible buffer can keep its decoded bitmap / GPU
+			// texture alive in memory-constrained WebViews.
+			mediaElement.style.animation = "none";
+			const backgroundElement =
+				mediaElement === this.imageOne
+					? this.imageOneBackground
+					: mediaElement === this.imageTwo
+						? this.imageTwoBackground
+						: null;
+			if (backgroundElement) {
+				backgroundElement.style.backgroundImage = "";
+			}
+
+			const tagName = mediaElement.tagName.toLowerCase();
+			if (tagName === "ha-camera-stream") {
+				try {
+					const [player, video] = getHaCameraStreamPlayerAndVideo(mediaElement);
+					if (video) {
+						video.pause();
+					}
+					if (player && typeof player.stop === "function") {
+						player.stop();
+					}
+				} catch (error) {
+					logger.debug(error);
+				}
+			} else {
+				if (typeof mediaElement.pause === "function") {
+					try {
+						mediaElement.pause();
+					} catch (error) {
+						logger.debug(error);
+					}
+				}
+				const src = mediaElement.getAttribute("src") || "";
+				if (src.startsWith("blob:")) {
+					URL.revokeObjectURL(src);
+				}
+				mediaElement.removeAttribute("src");
+				if (tagName === "video" && typeof mediaElement.load === "function") {
+					mediaElement.load();
+				}
+			}
+
+			mediaElement.mediaUrl = null;
+			mediaElement.infoCacheUrl = null;
+		}
+
+		releaseAllMedia() {
+			this.releaseMediaElement(this.imageOne);
+			this.releaseMediaElement(this.imageTwo);
+		}
+
 		replaceMediaElement(mediaElement, mediaType) {
 			if (typeof mediaElement.src === "string" && mediaElement.src.startsWith("blob:")) {
 				URL.revokeObjectURL(mediaElement.src);
@@ -2264,7 +2475,11 @@ function initWallpanel() {
 			if (mediaType === "video") {
 				// Do not set muted to true or the following error can occur:
 				// Uncaught (in promise) DOMException: The play() request was interrupted because video-only background media was paused to save power. https://goo.gl/LdLk22
-				Object.assign(newMediaElement, { preload: "auto", muted: false, volume: config.video_volume });
+				Object.assign(newMediaElement, {
+					preload: "auto",
+					muted: false,
+					volume: config.video_volume
+				});
 			}
 
 			mediaElement.replaceWith(newMediaElement);
@@ -2472,7 +2687,11 @@ function initWallpanel() {
 			};
 			eventNames.forEach(function (eventName) {
 				window.addEventListener(eventName, interactionHandler, true);
-				wp.windowEventHandlers.push({ eventName, handler: interactionHandler, options: true });
+				wp.windowEventHandlers.push({
+					eventName,
+					handler: interactionHandler,
+					options: true
+				});
 			});
 
 			const contextMenuHandler = (event) => {
@@ -2481,7 +2700,10 @@ function initWallpanel() {
 				}
 			};
 			window.addEventListener("contextmenu", contextMenuHandler);
-			this.windowEventHandlers.push({ eventName: "contextmenu", handler: contextMenuHandler });
+			this.windowEventHandlers.push({
+				eventName: "contextmenu",
+				handler: contextMenuHandler
+			});
 
 			const resizeHandler = () => {
 				try {
@@ -2499,7 +2721,10 @@ function initWallpanel() {
 				}
 			};
 			window.addEventListener("resize", resizeHandler);
-			this.windowEventHandlers.push({ eventName: "resize", handler: resizeHandler });
+			this.windowEventHandlers.push({
+				eventName: "resize",
+				handler: resizeHandler
+			});
 
 			const hassMoreInfoHandler = () => {
 				try {
@@ -2511,7 +2736,10 @@ function initWallpanel() {
 				}
 			};
 			window.addEventListener("hass-more-info", hassMoreInfoHandler);
-			this.windowEventHandlers.push({ eventName: "hass-more-info", handler: hassMoreInfoHandler });
+			this.windowEventHandlers.push({
+				eventName: "hass-more-info",
+				handler: hassMoreInfoHandler
+			});
 
 			this.infoBoxResizeObserver = new ResizeObserver(() => {
 				if (config.info_move_pattern === "corners") {
@@ -2526,6 +2754,12 @@ function initWallpanel() {
 		}
 
 		disconnectedCallback() {
+			if (this.afterFadeoutTimer) {
+				clearTimeout(this.afterFadeoutTimer);
+				this.afterFadeoutTimer = null;
+			}
+			this.releaseAllMedia();
+			this.clearMediaListRetry();
 			if (this.timerInterval) {
 				clearInterval(this.timerInterval);
 				this.timerInterval = null;
@@ -2577,6 +2811,10 @@ function initWallpanel() {
 
 			const sourceChange =
 				oldConfig.image_url != config.image_url ||
+				oldConfig.media_order != config.media_order ||
+				oldConfig.media_list_max_size != config.media_list_max_size ||
+				JSON.stringify(oldConfig.exclude_filenames) != JSON.stringify(config.exclude_filenames) ||
+				JSON.stringify(oldConfig.exclude_media_types) != JSON.stringify(config.exclude_media_types) ||
 				(mediaSourceType() == "immich-api" &&
 					(config.immich_shared_albums != oldConfig.immich_shared_albums ||
 						config.immich_memories != oldConfig.immich_memories ||
@@ -2592,6 +2830,8 @@ function initWallpanel() {
 				const switchMedia = this.screensaverRunning() && oldConfigAvailable;
 
 				if (sourceChange) {
+					this.clearMediaListRetry();
+					this.resetMediaPathLists();
 					this.mediaList = [];
 					this.mediaIndex = -1;
 				}
@@ -2902,7 +3142,10 @@ function initWallpanel() {
 				}
 			}
 			if (!this.noRepeatState) {
-				this.noRepeatState = { seed: Math.floor(Math.random() * 4294967296), index: -1 };
+				this.noRepeatState = {
+					seed: Math.floor(Math.random() * 4294967296),
+					index: -1
+				};
 				this.saveNoRepeatState();
 			}
 			return this.noRepeatState;
@@ -2916,14 +3159,24 @@ function initWallpanel() {
 			}
 		}
 
+		clearMediaListRetry() {
+			if (this.mediaListRetryTimer) {
+				clearTimeout(this.mediaListRetryTimer);
+				this.mediaListRetryTimer = null;
+			}
+			this.mediaListRetryAt = 0;
+		}
+
 		async updateMediaList(callback = null, force = false, retryCount = 0) {
 			if (!config.image_url) return;
 			if (this.updatingMediaList) return;
+			if (this.mediaListRetryAt > Date.now()) return;
 			if (!force) {
 				if (new Date().getTime() - this.lastMediaListUpdate < config.media_list_update_interval * 1000) {
 					return;
 				}
 			}
+			this.clearMediaListRetry();
 
 			const wp = this;
 			let updateFunction = null;
@@ -2953,19 +3206,32 @@ function initWallpanel() {
 			this.lastMediaListUpdate = Date.now();
 			try {
 				await updateFunction.bind(wp)();
+				this.clearMediaListRetry();
 				logger.debug(`Media list from ${sourceType} is now:`, wp.mediaList);
 				if (callback) {
 					callback();
 				}
 			} catch (error) {
 				const maxRetries = 3;
-				const retryDelay = 3000; // 3 seconds
+				let retryDelay = mediaListRetryDelay;
+				if (error.httpStatus === 429) {
+					if (Number.isFinite(error.retryAfterDelay)) {
+						retryDelay = Math.max(error.retryAfterDelay, mediaListRetryDelay);
+					} else {
+						retryDelay = Math.min(mediaListRateLimitRetryDelay * 2 ** retryCount, maxMediaListRateLimitRetryDelay);
+					}
+				}
 				logger.warn(`Failed to update media list from ${sourceType}:`, error);
 				if (retryCount < maxRetries) {
 					logger.warn(
 						`Retrying media list update in ${retryDelay / 1000} seconds (attempt ${retryCount + 1}/${maxRetries})...`
 					);
-					setTimeout(() => wp.updateMediaList(callback, true, retryCount + 1), retryDelay);
+					this.mediaListRetryAt = Date.now() + retryDelay;
+					this.mediaListRetryTimer = setTimeout(() => {
+						wp.mediaListRetryTimer = null;
+						wp.mediaListRetryAt = 0;
+						wp.updateMediaList(callback, true, retryCount + 1);
+					}, retryDelay);
 				} else {
 					const errorMsg = `Failed to update media list from ${config.image_url} after ${maxRetries} retries: ${error.message || stringify(error)}`;
 					logger.error(errorMsg);
@@ -2974,13 +3240,29 @@ function initWallpanel() {
 			this.updatingMediaList = false;
 		}
 
-		async findMedias(mediaContentId) {
+		resetMediaPathLists() {
+			this.mediaPathLists = [];
+			this.mediaPathQueue = [];
+			this.currentMediaPath = null;
+		}
+
+		limitMediaList(urls) {
+			if (urls.length > config.media_list_max_size) {
+				logger.info(`Using only ${config.media_list_max_size} of ${urls.length} media items`);
+				return urls.slice(0, config.media_list_max_size);
+			}
+			return urls;
+		}
+
+		async findMediaPathLists(mediaContentId, excludeRegExp = null) {
 			const wp = this;
-			logger.debug(`findMedias: ${mediaContentId}`);
-			const excludeRegExp = [];
-			if (config.exclude_filenames) {
-				for (const imageExclude of config.exclude_filenames) {
-					excludeRegExp.push(new RegExp(imageExclude));
+			logger.debug(`findMediaPathLists: ${mediaContentId}`);
+			if (!excludeRegExp) {
+				excludeRegExp = [];
+				if (config.exclude_filenames) {
+					for (const imageExclude of config.exclude_filenames) {
+						excludeRegExp.push(new RegExp(imageExclude));
+					}
 				}
 			}
 
@@ -2991,32 +3273,98 @@ function initWallpanel() {
 				});
 
 				logger.debug("Found media entry", mediaEntry);
-				const promises = mediaEntry.children.map(async (child) => {
+				const medias = [];
+				const directoryPromises = [];
+				for (const child of mediaEntry.children) {
 					const filename = child.media_content_id.replace(/^media-source:\/\/[^/]+/, "");
+					let excluded = false;
 					for (const exclude of excludeRegExp) {
+						exclude.lastIndex = 0;
 						if (exclude.test(filename)) {
-							return null; // Excluded by filename
+							excluded = true;
+							break;
 						}
+					}
+					if (excluded) {
+						continue;
 					}
 					if (["image", "video"].includes(child.media_class)) {
 						if (config.exclude_media_types && config.exclude_media_types.includes(child.media_class)) {
-							return null; // Excluded by media type
+							continue;
 						}
-						return child.media_content_id;
+						medias.push(child.media_content_id);
+					} else if (child.media_class == "directory") {
+						directoryPromises.push(wp.findMediaPathLists(child.media_content_id, excludeRegExp));
 					}
-					if (child.media_class == "directory") {
-						// Recursively find medias in subdirectory
-						return await wp.findMedias(child.media_content_id);
-					}
-					return null; // Not an image, video, or directory
-				});
+				}
 
-				const results = await Promise.all(promises);
-				// Flatten the results and filter out null values
-				return results.flat().filter((res) => res !== null);
+				const childPathLists = (await Promise.all(directoryPromises)).flat();
+				const pathLists = medias.length ? [{ path: mediaContentId, medias: medias }] : [];
+				return pathLists.concat(childPathLists);
 			} catch (error) {
 				logger.warn(`Error browsing media ${mediaContentId}:`, error);
 				throw error; // Re-throw the error to be caught by the caller
+			}
+		}
+
+		updateMediaPathQueue() {
+			const availablePaths = this.mediaPathLists.map((pathList) => pathList.path);
+			this.mediaPathQueue = this.mediaPathQueue.filter(
+				(path, index, paths) =>
+					path != this.currentMediaPath && availablePaths.includes(path) && paths.indexOf(path) == index
+			);
+		}
+
+		selectNextMediaPath() {
+			if (!this.mediaPathLists.length) {
+				this.mediaList = [];
+				this.mediaIndex = -1;
+				this.currentMediaPath = null;
+				return false;
+			}
+
+			if (!this.mediaPathQueue.length) {
+				this.mediaPathQueue = shuffleArray(this.mediaPathLists.map((pathList) => pathList.path));
+				if (this.mediaPathQueue.length > 1 && this.mediaPathQueue[0] == this.currentMediaPath) {
+					[this.mediaPathQueue[0], this.mediaPathQueue[1]] = [this.mediaPathQueue[1], this.mediaPathQueue[0]];
+				}
+			}
+
+			const nextPath = this.mediaPathQueue.shift();
+			const pathList = this.mediaPathLists.find((entry) => entry.path == nextPath);
+			if (!pathList) {
+				this.updateMediaPathQueue();
+				return this.selectNextMediaPath();
+			}
+
+			this.currentMediaPath = nextPath;
+			this.mediaList = this.limitMediaList(pathList.medias.slice().sort());
+			this.mediaIndex = -1;
+			logger.debug(`Selected media path ${nextPath}:`, this.mediaList);
+			return this.mediaList.length > 0;
+		}
+
+		updateRandomPathMediaLists(pathLists) {
+			const currentMediaUrl = this.mediaList[this.mediaIndex];
+			const previousMediaIndex = this.mediaIndex;
+			this.mediaPathLists = pathLists;
+			this.updateMediaPathQueue();
+
+			const currentPathList = this.mediaPathLists.find((entry) => entry.path == this.currentMediaPath);
+			if (!currentPathList) {
+				this.currentMediaPath = null;
+				this.mediaPathQueue = [];
+				this.selectNextMediaPath();
+				return;
+			}
+
+			this.mediaList = this.limitMediaList(currentPathList.medias.slice().sort());
+			if (currentMediaUrl && this.mediaList.includes(currentMediaUrl)) {
+				this.mediaIndex = this.mediaList.indexOf(currentMediaUrl);
+			} else if (previousMediaIndex >= 0) {
+				this.mediaIndex = Math.min(previousMediaIndex - 1, this.mediaList.length - 1);
+			} else {
+				this.mediaIndex = -1;
 			}
 		}
 
@@ -3025,7 +3373,14 @@ function initWallpanel() {
 			const wp = this;
 
 			try {
-				let urls = await wp.findMedias(mediaContentId);
+				const pathLists = await wp.findMediaPathLists(mediaContentId);
+				if (config.media_order == "random_path") {
+					wp.updateRandomPathMediaLists(pathLists);
+					return;
+				}
+
+				wp.resetMediaPathLists();
+				let urls = pathLists.flatMap((pathList) => pathList.medias);
 				wp.totalMediaCount = urls.length;
 				if (config.no_repeat) {
 					// Deterministic order (stable sort + seeded shuffle) so the persisted
@@ -3038,7 +3393,10 @@ function initWallpanel() {
 					if (state.index + 1 >= all.length) {
 						// Full pass complete: reshuffle with a new seed and start over
 						logger.info(`no_repeat: all ${all.length} media shown - starting a new pass`);
-						wp.noRepeatState = { seed: Math.floor(Math.random() * 4294967296), index: -1 };
+						wp.noRepeatState = {
+							seed: Math.floor(Math.random() * 4294967296),
+							index: -1
+						};
 						wp.saveNoRepeatState();
 						state = wp.noRepeatState;
 						all = seededShuffleArray(urls.sort(), state.seed);
@@ -3067,7 +3425,7 @@ function initWallpanel() {
 					wp.mediaList = urls;
 				}
 			} catch (error) {
-				// Error is logged in findMedias, re-throw for updateMediaList handler
+				// Error is logged in findMediaPathLists, re-throw for updateMediaList handler
 				throw new Error(`Failed to update image list from ${config.image_url}: ${error.message || stringify(error)}`);
 			}
 		}
@@ -3091,7 +3449,14 @@ function initWallpanel() {
 
 				if (!response.ok) {
 					const errorText = await response.text();
-					throw new Error(`Unsplash API request failed: ${response.status} ${response.statusText} - ${errorText}`);
+					const error = new Error(
+						`Unsplash API request failed: ${response.status} ${response.statusText} - ${errorText}`
+					);
+					error.httpStatus = response.status;
+					if (response.status === 429) {
+						error.retryAfterDelay = getRetryAfterDelay(response);
+					}
+					throw error;
 				}
 
 				const json = await response.json();
@@ -3201,26 +3566,30 @@ function initWallpanel() {
 			async function fetchAssetInfo(assets, apiKey) {
 				const fetchTags = config.immich_exclude_tag_names && config.immich_exclude_tag_names.length;
 				const needDimensions = !!exclude_media_orientation;
-				await Promise.all(
-					assets.map(async (asset) => {
-						const isImage = asset.type?.toLowerCase() === "image";
-						const needsDetailForEdit =
-							isImage &&
-							asset.isEdited !== true &&
-							(asset.width == null || asset.height == null || asset.isEdited === undefined);
-						const needsDetailForOrientation =
-							isImage && needDimensions && (asset.width == null || asset.height == null);
-						if (!asset.exifInfo || (fetchTags && !asset.tags) || needsDetailForOrientation || needsDetailForEdit) {
-							logger.debug(`Fetching asset info for ${asset.id}`);
-							const assetInfo = await wp._immichFetch(`${apiUrl}/assets/${asset.id}`, apiKey);
-							asset.exifInfo = assetInfo.exifInfo;
-							asset.tags = (assetInfo.tags || []).map((v) => v.value);
-							asset.width = assetInfo.width;
-							asset.height = assetInfo.height;
-							asset.isEdited = assetInfo.isEdited;
-						}
-					})
-				);
+				const assetInfoConcurrency = 10;
+				for (let offset = 0; offset < assets.length; offset += assetInfoConcurrency) {
+					const assetBatch = assets.slice(offset, offset + assetInfoConcurrency);
+					await Promise.all(
+						assetBatch.map(async (asset) => {
+							const isImage = asset.type?.toLowerCase() === "image";
+							const needsDetailForEdit =
+								isImage &&
+								asset.isEdited !== true &&
+								(asset.width == null || asset.height == null || asset.isEdited === undefined);
+							const needsDetailForOrientation =
+								isImage && needDimensions && (asset.width == null || asset.height == null);
+							if (!asset.exifInfo || (fetchTags && !asset.tags) || needsDetailForOrientation || needsDetailForEdit) {
+								logger.debug(`Fetching asset info for ${asset.id}`);
+								const assetInfo = await wp._immichFetch(`${apiUrl}/assets/${asset.id}`, apiKey);
+								asset.exifInfo = assetInfo.exifInfo;
+								asset.tags = (assetInfo.tags || []).map((v) => v.value);
+								asset.width = assetInfo.width;
+								asset.height = assetInfo.height;
+								asset.isEdited = assetInfo.isEdited;
+							}
+						})
+					);
+				}
 			}
 
 			async function processAssets(assets, apiKey, folderName = null) {
@@ -3365,7 +3734,12 @@ function initWallpanel() {
 									logger.debug(`Fetching asset metadata page ${page}`);
 									const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 										method: "POST",
-										body: JSON.stringify({ personIds: personIds, withExif: true, page: page, size: 1000 })
+										body: JSON.stringify({
+											personIds: personIds,
+											withExif: true,
+											page: page,
+											size: 1000
+										})
 									});
 									logger.debug(`Got immich API response`, searchResults);
 									if (!searchResults.assets.count) {
@@ -3408,7 +3782,12 @@ function initWallpanel() {
 							logger.debug(`Fetching asset metadata page ${page}`);
 							const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 								method: "POST",
-								body: JSON.stringify({ isFavorite: true, withExif: true, page: page, size: 1000 })
+								body: JSON.stringify({
+									isFavorite: true,
+									withExif: true,
+									page: page,
+									size: 1000
+								})
 							});
 							logger.debug("Got immich API response", searchResults);
 							if (!searchResults.assets.count) {
@@ -3445,7 +3824,12 @@ function initWallpanel() {
 								logger.debug(`Fetching asset metadata page ${page}`);
 								const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 									method: "POST",
-									body: JSON.stringify({ tagIds: tagIds, withExif: true, page: page, size: 1000 })
+									body: JSON.stringify({
+										tagIds: tagIds,
+										withExif: true,
+										page: page,
+										size: 1000
+									})
 								});
 								logger.debug("Got immich API response", searchResults);
 								if (!searchResults.assets.count) {
@@ -3492,7 +3876,11 @@ function initWallpanel() {
 								while (true) {
 									const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 										method: "POST",
-										body: JSON.stringify({ albumIds: [album.id], withExif: true, page })
+										body: JSON.stringify({
+											albumIds: [album.id],
+											withExif: true,
+											page
+										})
 									});
 									logger.debug(`Got immich album assets (page ${page})`, searchResults);
 									await processAssets(searchResults.assets.items, apiKey, album.albumName);
@@ -3531,10 +3919,27 @@ function initWallpanel() {
 			if (config.force_load_media_with_fetch) {
 				useFetch = true;
 			}
+			const responseError = (elem, response) => {
+				const error = new Error(
+					`Failed to load ${elem.tagName} "${url}": HTTP ${response.status} ${response.statusText}`.trim()
+				);
+				error.response = {
+					url: response.url,
+					status: response.status,
+					statusText: response.statusText,
+					type: response.type
+				};
+				return error;
+			};
 			// Setting the src attribute works better than fetch because cross-origin requests aren't blocked
 			const loadMediaWithElement = async (elem) => {
 				const tagName = elem.tagName.toLowerCase();
-				const loadEventName = { img: "load", video: "loadeddata", iframe: "load", embed: "load" }[tagName];
+				const loadEventName = {
+					img: "load",
+					video: "loadeddata",
+					iframe: "load",
+					embed: "load"
+				}[tagName];
 				if (!loadEventName) {
 					throw new Error(`Unsupported element tag "${elem.tagName}"`);
 				}
@@ -3545,62 +3950,85 @@ function initWallpanel() {
 						elem.removeEventListener(loadEventName, onLoad);
 					};
 
-					const onLoad = () => {
+					const onLoad = async () => {
 						cleanup();
+						// Firefox can fire load before the new image is ready to be composited.
+						// Wait for decoding so a reused slideshow buffer cannot flash its old frame.
+						if (tagName === "img" && typeof elem.decode === "function") {
+							try {
+								await elem.decode();
+							} catch (error) {
+								// Some browsers reject decode() for images they have already loaded and can
+								// display. The load event is authoritative here; a decode() rejection must
+								// not turn an otherwise valid slideshow item into a black error slide.
+								logger.debug(`Failed to pre-decode loaded image "${url}":`, error);
+							}
+						}
 						resolve();
 					};
 
 					const onError = () => {
 						cleanup();
-						reject(new Error(`Failed to load ${elem.tagName} "${url}"`));
+						const error = new Error(`Failed to load ${elem.tagName} "${url}"`);
+						error.mediaElement = {
+							tagName: elem.tagName,
+							currentSrc: elem.currentSrc || elem.src || "",
+							complete: elem.complete,
+							naturalWidth: elem.naturalWidth,
+							naturalHeight: elem.naturalHeight,
+							readyState: elem.readyState,
+							networkState: elem.networkState
+						};
+						if (elem.error) {
+							error.mediaElement.error = {
+								code: elem.error.code,
+								message: elem.error.message
+							};
+						}
+						reject(error);
 					};
 
 					elem.addEventListener(loadEventName, onLoad);
 					elem.onerror = onError;
 				});
 				if (useFetch) {
+					headers = headers || {};
 					if (config.stream_load_media) {
-						fetch(url, { headers: headers })
-							.then((response) => {
-								if (!response.ok) {
-									throw new Error(`Failed to load ${elem.tagName} "${url}": ${response}`);
-								}
-								if (!response.body) {
-									throw new Error(`Failed to load ${elem.tagName} "${url}": empty body`);
-								}
-								const reader = response.body.getReader();
-								return new ReadableStream({
-									start(controller) {
-										return pump();
-										function pump() {
-											return reader.read().then(({ done, value }) => {
-												// When no more data needs to be consumed, close the stream
-												if (done) {
-													controller.close();
-													return;
-												}
-												// Enqueue the next data chunk into our target stream
-												controller.enqueue(value);
-												return pump();
-											});
+						const response = await fetch(url, { headers: headers });
+						if (!response.ok) {
+							throw responseError(elem, response);
+						}
+						if (!response.body) {
+							throw new Error(`Failed to load ${elem.tagName} "${url}": empty body`);
+						}
+						const reader = response.body.getReader();
+						const stream = new ReadableStream({
+							start(controller) {
+								return pump();
+								function pump() {
+									return reader.read().then(({ done, value }) => {
+										// When no more data needs to be consumed, close the stream
+										if (done) {
+											controller.close();
+											return;
 										}
-									}
-								});
-							})
-							.then((stream) => new Response(stream))
-							.then((response) => response.blob())
-							.then((blob) => {
-								if (typeof elem.src === "string" && elem.src.startsWith("blob:")) {
-									URL.revokeObjectURL(elem.src);
+										// Enqueue the next data chunk into our target stream
+										controller.enqueue(value);
+										return pump();
+									});
 								}
-								elem.src = URL.createObjectURL(blob);
-							});
+							}
+						});
+						const blob = await new Response(stream).blob();
+						if (typeof elem.src === "string" && elem.src.startsWith("blob:")) {
+							URL.revokeObjectURL(elem.src);
+						}
+						elem.src = URL.createObjectURL(blob);
 					} else {
-						headers = headers || {};
 						const response = await fetch(url, { headers: headers });
 						logger.debug("Got respone", response);
 						if (!response.ok) {
-							throw new Error(`Failed to load ${elem.tagName} "${url}": ${response}`);
+							throw responseError(elem, response);
 						}
 						// The object URL created by URL.createObjectURL() must be released
 						// using URL.revokeObjectURL() to free the associated memory again.
@@ -3670,6 +4098,9 @@ function initWallpanel() {
 			}
 			let windowExhausted = false;
 			if (mediaIndex >= this.mediaList.length) {
+				if (config.media_order == "random_path" && updateIndex) {
+					this.selectNextMediaPath();
+				}
 				mediaIndex = 0;
 				windowExhausted = config.no_repeat && this.mediaListDirection == "forwards";
 			} else if (mediaIndex < 0) {
@@ -3846,7 +4277,9 @@ function initWallpanel() {
 				return;
 			}
 			this.updatingMedia = true;
-			element.updateMediaError = false;
+			// The inactive buffer still contains the image shown two slides ago. Hide it
+			// explicitly while its source is replaced to avoid stale-frame compositor flashes.
+			element.style.visibility = "hidden";
 			try {
 				if (element == this.getActiveMediaElement()) {
 					const inactiveElement = this.getInactiveMediaElement();
@@ -3878,7 +4311,6 @@ function initWallpanel() {
 				// Keep the original (unresolved) URL for error reporting -
 				// updateMediaFromMediaSource rewrites element.mediaUrl to the resolved http URL
 				element.originalMediaUrl = element.mediaUrl;
-				element.mediaLoadFailed = false;
 
 				if (mediaSourceType() == "media-source") {
 					element = await this.updateMediaFromMediaSource(element);
@@ -3934,19 +4366,14 @@ function initWallpanel() {
 					}
 				}
 			} catch (error) {
-				// Example: "TypeError: Failed to fetch"
-				// This is most likely due to a network error.
-				// The network error can be caused by power-saving settings on mobile devices.
-				// Make sure the "Keep WiFi on during sleep" option is enabled.
-				// Set your WiFi connection to "not metered".
-				element.updateMediaError = true;
+				// Keep the active media visible when the inactive buffer cannot be loaded.
+				// The timer will retry with the next media item after a short delay.
 				logger.error(`Failed to update media from ${element.mediaUrl}:`, error);
-				element.mediaLoadFailed = true;
-
 				// Report error to media_index if configured
 				if (config.handle_image_errors && element.originalMediaUrl) {
 					this.reportMediaError(element.originalMediaUrl, error);
 				}
+				return null;
 			} finally {
 				this.updatingMedia = false;
 			}
@@ -4132,8 +4559,13 @@ function initWallpanel() {
 		}
 
 		async switchActiveMedia(eventType) {
+			if (this.updatingMedia) {
+				logger.debug("Already switching media");
+				return;
+			}
 			if (this.afterFadeoutTimer) {
 				clearTimeout(this.afterFadeoutTimer);
+				this.afterFadeoutTimer = null;
 			}
 
 			const sourceType = mediaSourceType();
@@ -4190,25 +4622,10 @@ function initWallpanel() {
 			const updateElement = this.getInactiveMediaElement();
 			const element = await this.updateMedia(updateElement);
 			if (!element) {
+				this.mediaLoadRetryAt = Date.now() + mediaLoadRetryDelay;
 				return;
 			}
-			if (element.mediaLoadFailed) {
-				element.mediaLoadFailed = false;
-				this.consecutiveMediaErrors = (this.consecutiveMediaErrors || 0) + 1;
-				const maxErrorSkips = Math.min(this.mediaList.length || 10, 10);
-				if (this.screensaverRunning() && this.consecutiveMediaErrors <= maxErrorSkips) {
-					logger.warn(
-						`Media failed to load, skipping to next (attempt ${this.consecutiveMediaErrors}/${maxErrorSkips})`
-					);
-					setTimeout(() => this.switchActiveMedia("error_skip"), 100);
-				} else if (this.consecutiveMediaErrors > maxErrorSkips) {
-					// Rate limit: fall back to the normal display_time pace, which still
-					// advances through the list when many items fail in a row
-					logger.error("Too many consecutive media load failures, waiting for next rotation");
-				}
-				return;
-			}
-			this.consecutiveMediaErrors = 0;
+			this.mediaLoadRetryAt = 0;
 			this._switchActiveMedia(element, crossfadeMillis);
 		}
 
@@ -4254,23 +4671,22 @@ function initWallpanel() {
 			this.restartProgressBarAnimation();
 			this.restartKenBurnsEffect();
 
-			if (curMedia.tagName.toLowerCase() === "video") {
-				this.afterFadeoutTimer = setTimeout(function () {
-					if (curMedia.tagName.toLowerCase() === "video") {
-						try {
-							curMedia.pause();
-						} catch (e) {
-							logger.debug(e);
-						}
-					}
-				}, crossfadeMillis);
-			}
+			const wp = this;
+			this.afterFadeoutTimer = setTimeout(function () {
+				wp.afterFadeoutTimer = null;
+				// A rapid manual switch may reuse this buffer before the old fade timer
+				// fires. Only release it while it is still the inactive buffer.
+				if (curMedia === wp.getInactiveMediaElement()) {
+					wp.releaseMediaElement(curMedia);
+				}
+			}, crossfadeMillis);
 		}
 
 		showMessage(type, title, text, timeout = 5000) {
 			// type: info / success / warning / error
-			if (!this.messageContainer) {
-				return;
+			// Returns false if the message could not be displayed, so callers can fall back
+			if (!this.messageContainer || this.messageContainer.style.visibility == "hidden") {
+				return false;
 			}
 
 			const message = document.createElement("div");
@@ -4291,6 +4707,7 @@ function initWallpanel() {
 
 			const wp = this;
 			setTimeout(() => wp.hideMessage(message), timeout);
+			return true;
 		}
 
 		hideMessage(message) {
@@ -4321,6 +4738,11 @@ function initWallpanel() {
 		async startScreensaver() {
 			logger.debug("Start screensaver");
 
+			if (this.afterFadeoutTimer) {
+				clearTimeout(this.afterFadeoutTimer);
+				this.afterFadeoutTimer = null;
+			}
+			this.mediaLoadRetryAt = 0;
 			this.screensaverStartedAt = Date.now();
 			this.screensaverStoppedAt = null;
 			this.currentWidth = this.screensaverContainer.clientWidth;
@@ -4450,6 +4872,11 @@ function initWallpanel() {
 		stopScreensaver(fadeOutTime = 0.0) {
 			logger.debug("Stop screensaver");
 
+			if (this.afterFadeoutTimer) {
+				clearTimeout(this.afterFadeoutTimer);
+				this.afterFadeoutTimer = null;
+			}
+			this.mediaLoadRetryAt = 0;
 			this.screensaverStartedAt = null;
 			this.screensaverStoppedAt = Date.now();
 
@@ -4478,6 +4905,17 @@ function initWallpanel() {
 			if (this.screenWakeLock.enabled) {
 				this.screenWakeLock.disable();
 			}
+
+			const wp = this;
+			this.afterFadeoutTimer = setTimeout(
+				function () {
+					wp.afterFadeoutTimer = null;
+					if (!wp.screensaverRunning()) {
+						wp.releaseAllMedia();
+					}
+				},
+				Math.round(fadeOutTime * 1000)
+			);
 
 			setTimeout(this.setScreensaverEntityState.bind(this), 25);
 		}
@@ -4527,7 +4965,8 @@ function initWallpanel() {
 				} else {
 					displayTimeElapsed = now - this.lastMediaUpdate >= this.getDisplayTime() * 1000;
 				}
-				if (!this.isPaused && displayTimeElapsed) {
+				const switchMedia = this.mediaLoadRetryAt > 0 ? now >= this.mediaLoadRetryAt : displayTimeElapsed;
+				if (!this.isPaused && !this.updatingMedia && switchMedia) {
 					this.switchActiveMedia("display_time_elapsed");
 				}
 				if (now - this.lastMediaListUpdate >= config.media_list_update_interval * 1000) {
@@ -4732,16 +5171,20 @@ function initWallpanel() {
 			if (evt.type == "touchstart") {
 				if (evt.touches && evt.touches[0]) {
 					this.touchStartX = evt.touches[0].clientX;
+					this.touchStartY = evt.touches[0].clientY;
 				}
 				return;
 			} else if (evt.type == "touchend" && this.touchStartX >= 0 && evt.changedTouches && evt.changedTouches[0]) {
 				const diffX = evt.changedTouches[0].clientX - this.touchStartX;
-				if (diffX >= 5) {
+				const diffY = evt.changedTouches[0].clientY - this.touchStartY;
+				const swipeThreshold = Math.max(20, window.innerWidth * 0.03);
+				if (diffX >= swipeThreshold && Math.abs(diffX) > Math.abs(diffY)) {
 					swipe = "right";
-				} else if (diffX <= -5) {
+				} else if (diffX <= -swipeThreshold && Math.abs(diffX) > Math.abs(diffY)) {
 					swipe = "left";
 				}
 				this.touchStartX = -1;
+				this.touchStartY = -1;
 			}
 
 			if (!this.screensaverRunning()) {

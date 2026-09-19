@@ -70,7 +70,7 @@ You can set the following configuration parameters for every individual Home Ass
 | image_background                 | Possible values are `color` and `image`. When set to `image`, a snapshot from the current media item is used as the background, covering the entire screen. To customize its appearance, apply styles using the `wallpanel-screensaver-image-background` class. | color |
 | media_list_update_interval       | When using a local media source, the media list is updated at this interval.                           | 3600       |
 | media_list_max_size              | The maximum number of media items to fetch from the media source.                                      | 500        |
-| media_order                      | The order in which the images are displayed (possible values are: sorted / random / random_but_synced). With `random_but_synced` every device shows the same pseudo-random image at the same time (a shared, time-derived order) — handy for multiple wall displays.                    | random     |
+| media_order                      | The order in which the images are displayed (possible values are: sorted / random / random_but_synced / random_path). With `random_but_synced` every device shows the same pseudo-random image at the same time. With `random_path`, WallPanel randomly selects a media-source folder and displays its media sequentially before selecting another folder. See [Media Sources](media-sources.md#random-path-order). | random     |
 | no_repeat                        | Guarantee every image in the library is shown exactly once per pass: the library is deterministically shuffled and walked with a persisted position (two numbers in browser localStorage), surviving reloads and restarts. media_list_max_size is respected as a sliding window. Once the whole library has been shown, a new pass starts with a fresh shuffle. Media-source only. | false      |
 | skip_next_entity                 | An entity (e.g. input_datetime / input_text). Whenever its state changes, wallpanel skips to the next image. | ""     |
 | handle_image_errors              | Report media load failures to the media_index integration (media_index.mark_file_error).               | false      |
@@ -207,6 +207,13 @@ wallpanel:
   image_url: 'https://api.unsplash.com/photos/random?client_id=YOUR_ACCESS_KEY&query=${entity:input_text.wallpanel_unsplash_query}'
 ```
 
+Placeholders also work in nested configuration, including view definitions:
+```yaml
+wallpanel:
+  views:
+    - title: '${entity:input_select.wallpanel_screensaver_view}'
+```
+
 If Browser Mod is available, you can also use the `${browser_id}` placeholder:
 ```yaml
 wallpanel:
@@ -308,4 +315,3 @@ https://hass:8123/dashboard-test/1
 ```
 
 If you leave the list empty, WallPanel will be enabled on all views by default.
-
