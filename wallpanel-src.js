@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.66.3-greg.1";
+const version = "4.66.3-greg.2";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -68,6 +68,7 @@ const defaultConfig = {
 	immich_resolution: "preview",
 	image_fit_landscape: "cover", // cover / contain
 	image_fit_portrait: "contain", // cover / contain
+	image_max_crop: 0, // 0-1: show the whole media (contain) when cover would hide more than this fraction of it, 0 = off
 	calculate_media_size: true,
 	media_horizontal_align: "center", // left / center / right
 	media_vertical_align: "middle", // top / middle  / bottom
@@ -1153,11 +1154,15 @@ function updateConfig() {
 
 	if (config.image_url) {
 		config.image_url = config.image_url.replace(/^media-entity:\/\//, "media-entity-image://");
-		if (config.image_url.startsWith("/")) {
-			config.image_url = `media-source://media_source${config.image_url}`;
-		}
-		if (mediaSourceType() == "media-source") {
-			config.image_url = config.image_url.replace(/\/+$/, "");
+		if (config.image_url.startsWith("/") || config.image_url.startsWith("media-source://")) {
+			// "a|b" mixes several media-source folders into one slideshow.
+			// Empty parts are dropped: an empty folder path would otherwise expand to the whole library.
+			const roots = config.image_url
+				.split("|")
+				.map((url) => url.trim())
+				.filter((url) => url)
+				.map((url) => (url.startsWith("/") ? `media-source://media_source${url}` : url).replace(/\/+$/, ""));
+			config.image_url = [...new Set(roots)].join("|");
 		}
 		if (mediaSourceType() == "unsplash-api" && config.media_list_update_interval < 90) {
 			// Unsplash API currently places a limit of 50 requests per hour
@@ -3004,7 +3009,8 @@ function initWallpanel() {
 					mediaSourceType() === "media-source"
 						? infoCacheUrl.replace(/\?[^?]*$/, "").replace(/\/+$/, "")
 						: mediaUrlWithoutQuery;
-				mediaInfo.image.relativePath = baseUrl.replace(config.image_url, "").replace(/^\/+/, "");
+				const root = config.image_url.split("|").find((url) => baseUrl.startsWith(url)) || config.image_url;
+				mediaInfo.image.relativePath = baseUrl.replace(root, "").replace(/^\/+/, "");
 			}
 			if (mediaInfo.image.filename === undefined) {
 				mediaInfo.image.filename = mediaUrlWithoutQuery.replace(/^.*[\\/]/, "");
@@ -3369,11 +3375,11 @@ function initWallpanel() {
 		}
 
 		async updateMediaListFromMediaSource() {
-			const mediaContentId = config.image_url;
 			const wp = this;
 
 			try {
-				const pathLists = await wp.findMediaPathLists(mediaContentId);
+				const roots = config.image_url.split("|");
+				const pathLists = (await Promise.all(roots.map((root) => wp.findMediaPathLists(root)))).flat();
 				if (config.media_order == "random_path") {
 					wp.updateRandomPathMediaLists(pathLists);
 					return;
@@ -4431,14 +4437,20 @@ function initWallpanel() {
 				width = mediaElem.naturalWidth;
 				height = mediaElem.naturalHeight;
 			}
-			const mediaFit = !width || !height || width >= height ? config.image_fit_landscape : config.image_fit_portrait; // cover / contain
+			let mediaFit = !width || !height || width >= height ? config.image_fit_landscape : config.image_fit_portrait; // cover / contain
+			const availWidth = this.screensaverContainer.clientWidth;
+			const availHeight = this.screensaverContainer.clientHeight;
+			if (mediaFit == "cover" && config.image_max_crop > 0 && width && height && availWidth && availHeight) {
+				const ratio = width / height / (availWidth / availHeight);
+				if (1 - Math.min(ratio, 1 / ratio) > config.image_max_crop) {
+					mediaFit = "contain";
+				}
+			}
 
 			activeElem.style.position = "absolute";
 			activeElem.style.left = "0px";
 			activeElem.style.top = "0px";
 			activeElem.style.objectFit = mediaFit;
-			const availWidth = this.screensaverContainer.clientWidth;
-			const availHeight = this.screensaverContainer.clientHeight;
 			let setHeight = availHeight;
 			let setWidth = availWidth;
 			let hiddenHeight = 0;

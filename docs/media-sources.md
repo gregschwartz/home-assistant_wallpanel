@@ -48,6 +48,7 @@ Instead of using `media-source://media_source/` as `image_url` you can just use 
 - `/` = Images in all Local Media sources
 - `/media1` = Images in the Local Media directory named `media1`
 - `/media1/folder1` = Images in `folder1` of the Local Media directory named `media1`
+- `/media1/folder1|/media1/folder2` = Images of both folders, mixed into one slideshow (separate folders with `|`)
 
 If you are using the [Synology DSM](https://www.home-assistant.io/integrations/synology_dsm/) integration, and want to use an Photo album from there you can use:
 
